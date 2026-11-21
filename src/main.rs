@@ -9,6 +9,7 @@ mod resolve;
 mod detect;
 mod langs;
 mod syntax;
+mod update;
 mod testing;
 mod util;
 mod view;
@@ -56,6 +57,7 @@ pub struct State {
     pub bar_base: String,
     pub cands: Vec<resolve::Res>,
     pub idle_paths: Vec<String>,
+    pub bar_cmd: Option<BarCmd>,
     pub cand_sel: usize,
     pub resolve_note: String,
     pub typeahead: (String, i64),
@@ -178,7 +180,7 @@ pub fn push_status(ui: &App, st: &State) {
 
 fn apply_opts(ui: &App, cfg: &config::Config) {
     let o = &cfg.opts;
-    ui.set_opt_hidden(o.hidden); ui.set_opt_sizes(o.folder_sizes); ui.set_opt_lone(o.lone); ui.set_opt_pane(o.pane); ui.set_opt_motion(o.motion);
+    ui.set_opt_hidden(o.hidden); ui.set_opt_sizes(o.folder_sizes); ui.set_opt_lone(o.lone); ui.set_opt_pane(o.pane); ui.set_opt_motion(o.motion); ui.set_opt_updates(o.update_check);
     ui.set_opt_theme(if o.theme == "light" { 1 } else { 0 });
     let th = ui.global::<Theme>();
     th.set_light(o.theme == "light");
@@ -296,7 +298,10 @@ pub fn go(ui: &App, st: &mut State, path: &str, hist: Hist, select: Option<&str>
     }
     if st.cfg.opts.motion { ui.set_list_opacity(0.0); let w = ui.as_weak(); slint::Timer::single_shot(std::time::Duration::from_millis(24), move || { if let Some(u) = w.upgrade() { u.set_list_opacity(1.0); } }); }
     push_rows(ui, st);
+    // opening a folder starts at the top at once; only scrolling inside a folder is animated
+    ui.set_list_ms(0);
     ui.set_list_y(0.0);
+    { let w = ui.as_weak(); slint::Timer::single_shot(std::time::Duration::from_millis(60), move || { if let Some(u) = w.upgrade() { u.set_list_ms(130); } }); }
     if let Some(p) = st.cur { reveal(ui, st, p); }
     push_chrome(ui, st);
     view::schedule_pane(st);
@@ -393,6 +398,29 @@ pub fn open_row(ui: &App, st: &mut State, p: usize) {
 
 // ---------------------------------------------------------------- the go bar
 
+/// things you can type in the bar that do something instead of going somewhere
+#[derive(Clone)]
+pub enum BarCmd { Alias(String), Pin }
+
+fn parse_cmd(text: &str) -> Option<BarCmd> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("pin") { return Some(BarCmd::Pin); }
+    let rest = t.get(..6).filter(|h| h.eq_ignore_ascii_case("alias ")).map(|_| t[6..].trim())?;
+    (!rest.is_empty() && !rest.contains(char::is_whitespace)).then(|| BarCmd::Alias(rest.to_lowercase()))
+}
+
+fn set_alias(ui: &App, st: &mut State, name: &str) {
+    if name.contains(['\\', '/', ':']) { toast(ui, st, "An alias name can't contain \\ / or :"); return; }
+    let path = st.cwd.clone();
+    let home = st.known.home.clone();
+    match st.cfg.aliases.iter_mut().find(|a| a.name.eq_ignore_ascii_case(name)) {
+        Some(a) => { a.path = path.clone(); toast(ui, st, &format!("Alias \"{name}\" now points to {}", short_path(&path, &home))); }
+        None => { st.cfg.aliases.push(config::Alias { name: name.to_string(), path: path.clone() }); toast(ui, st, &format!("Alias \"{name}\" saved: {}", short_path(&path, &home))); }
+    }
+    st.cfg.save();
+    push_chrome(ui, st);
+}
+
 fn runs_for(res: &resolve::Res) -> Vec<Run> {
     let full = res.lone.last().map(|l| l.1.clone()).unwrap_or_else(|| res.final_path.clone());
     let sg = segs(&full);
@@ -433,6 +461,16 @@ fn note_for(s: &resolve::Step) -> String {
 }
 
 fn draw_drop(ui: &App, st: &State) {
+    if let Some(c) = &st.bar_cmd {
+        let sp = short_path(&st.cwd, &st.known.home);
+        let label = match c { BarCmd::Alias(n) => format!("save alias {n}  →  {sp}"), BarCmd::Pin => if st.cfg.pins.iter().any(|p| eq(p, &st.cwd)) { format!("unpin {sp}") } else { format!("pin {sp}") } };
+        let row = CandRow { runs: ModelRc::new(VecModel::from(vec![Run { text: label.into(), kind: 1 }])), note: "command".into(), selected: true, bad: false };
+        ui.set_cands(ModelRc::new(VecModel::from(vec![row])));
+        ui.set_drop_title(SharedString::new());
+        ui.set_trace(ModelRc::new(VecModel::from(Vec::<TraceRow>::new())));
+        ui.set_trace_foot("Press Enter to do it, Esc to cancel".into());
+        return;
+    }
     let idle = st.cands.is_empty() && !st.idle_paths.is_empty();
     let home = &st.known.home;
     let rows: Vec<CandRow> = if idle {
@@ -462,6 +500,7 @@ fn draw_drop(ui: &App, st: &State) {
 }
 
 fn bar_open(ui: &App, st: &mut State) {
+    st.bar_cmd = None;
     st.bar_base = st.cwd.clone();
     st.cands.clear();
     st.cand_sel = 0;
@@ -474,6 +513,7 @@ fn bar_open(ui: &App, st: &mut State) {
 }
 
 fn bar_close(ui: &App, st: &mut State) {
+    st.bar_cmd = None;
     ui.set_bar_editing(false);
     st.cands.clear();
     st.idle_paths.clear();
@@ -482,6 +522,8 @@ fn bar_close(ui: &App, st: &mut State) {
 
 fn bar_edited(ui: &App, st: &mut State, text: &str) {
     st.cand_sel = 0;
+    st.bar_cmd = parse_cmd(text);
+    if st.bar_cmd.is_some() { st.cands.clear(); st.idle_paths.clear(); draw_drop(ui, st); return; }
     if text.trim().is_empty() || text == st.bar_base {
         st.cands.clear();
         draw_drop(ui, st);
@@ -500,6 +542,12 @@ fn bar_edited(ui: &App, st: &mut State, text: &str) {
 }
 
 fn bar_accept(ui: &App, st: &mut State) {
+    if let Some(c) = st.bar_cmd.clone() {
+        bar_close(ui, st);
+        ui.invoke_focus_list();
+        match c { BarCmd::Alias(n) => set_alias(ui, st, &n), BarCmd::Pin => { let p = st.cwd.clone(); toggle_pin(ui, st, &p); } }
+        return;
+    }
     let target = if let Some(r) = st.cands.get(st.cand_sel) {
         Some((r.dir.clone(), r.file.clone(), r.partial.then(|| r.unresolved.clone())))
     } else { st.idle_paths.get(st.cand_sel).map(|p| (p.clone(), None, None)) };
@@ -612,8 +660,14 @@ fn already_running() -> bool {
     let name: Vec<u16> = r"Local\hop-single-instance".encode_utf16().chain(Some(0)).collect();
     let title: Vec<u16> = "hop".encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let _h = CreateMutexW(std::ptr::null(), 0, name.as_ptr()); // held for the life of the process
-        if GetLastError() != ERROR_ALREADY_EXISTS { std::mem::forget(_h); return false; }
+        // after an update the old process is still shutting down, give it a moment to let go of the mutex
+        let tries = if std::env::args().any(|a| a == "--after-update") { 50 } else { 1 };
+        for i in 0..tries {
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr()); // held for the life of the process
+            if GetLastError() != ERROR_ALREADY_EXISTS { std::mem::forget(h); return false; }
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            if i + 1 < tries { std::thread::sleep(std::time::Duration::from_millis(100)); }
+        }
         let w = FindWindowW(std::ptr::null(), title.as_ptr());
         if !w.is_null() { if IsIconic(w) != 0 { ShowWindow(w, SW_RESTORE); } SetForegroundWindow(w); }
         true
@@ -639,6 +693,7 @@ fn main() {
 
     let known = sys::known();
     let cfg = Config::load(&known);
+    let cfg_update = (cfg.opts.update_check, cfg.opts.update_skip.clone());
     let start = arg("--cwd").or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned()).filter(|p| std::path::Path::new(p).is_dir()).unwrap_or_else(|| known.home.clone());
     let index = Index::default();
     {
@@ -654,7 +709,7 @@ fn main() {
         known, drives: sys::drives(), index, watcher: Watcher::default(), idx_status: (0, false),
         tabs: vec![Tab { path: start.clone(), back: vec![], fwd: vec![], ed: None }], tab: 0, cwd: start.clone(),
         entries: vec![], view: vec![], pos: HashMap::new(), sel: HashSet::new(), cur: None, anchor: None, sort_key: 0, sort_dir: 1, filter: String::new(),
-        rows: Rc::new(VecModel::default()), bar_base: String::new(), cands: vec![], idle_paths: vec![], cand_sel: 0, resolve_note: String::new(), typeahead: (String::new(), 0), toast: String::new(), renaming: None, clip: None, undo: vec![], armed: None, media: view::Media::new(), cfg,
+        rows: Rc::new(VecModel::default()), bar_base: String::new(), cands: vec![], idle_paths: vec![], bar_cmd: None, cand_sel: 0, resolve_note: String::new(), typeahead: (String::new(), 0), toast: String::new(), renaming: None, clip: None, undo: vec![], armed: None, media: view::Media::new(), cfg,
     };
     CTX.with(|c| *c.borrow_mut() = Some((ui.as_weak(), state)));
 
@@ -668,6 +723,7 @@ fn main() {
     ui.on_crumb_clicked(|i| { with(|ui, st| { let t = &st.tabs[st.tab]; let base = if t.ed.is_some() { t.path.clone() } else { st.cwd.clone() }; if t.ed.is_some() && (i as usize) + 1 == segs(&base).len() { return; } let sg = segs(&base); let mut p = String::new(); for (n, s) in sg.iter().enumerate().take(i as usize + 1) { p = if n == 0 { format!("{}\\", s) } else { join(&p, s) }; } let me = leaf(&st.cwd).to_string(); go(ui, st, &p, Hist::Push, if (i as usize) + 2 == sg.len() { Some(&me) } else { None }); }); });
     ui.on_bar_open(|| { with(|ui, st| bar_open(ui, st)); });
     ui.on_bar_edited(|t| { with(|ui, st| bar_edited(ui, st, t.as_str())); });
+    ui.on_bar_closed(|| { with(|ui, st| { bar_close(ui, st); ui.invoke_focus_list(); }); });
     ui.on_bar_accept(|| { with(|ui, st| bar_accept(ui, st)); });
     ui.on_bar_key(|t| with(|ui, st| bar_key(ui, st, t.as_str())).unwrap_or(false));
     ui.on_cand_clicked(|i| { with(|ui, st| { st.cand_sel = i as usize; bar_accept(ui, st); }); });
@@ -691,9 +747,10 @@ fn main() {
     ui.on_win_min({ let w = ui.as_weak(); move || { if let Some(ui) = w.upgrade() { ui.window().set_minimized(true); } } });
     ui.on_win_max({ let w = ui.as_weak(); move || { if let Some(ui) = w.upgrade() { let m = !ui.window().is_maximized(); ui.window().set_maximized(m); ui.set_maximized(m); } } });
     ui.on_win_close(|| { let _ = slint::quit_event_loop(); });
+    ui.on_update_action(|w| { with(|ui, st| update::action(ui, st, w)); });
     ui.on_setting_toggled(|k| { with(|ui, st| {
         let o = &mut st.cfg.opts;
-        match k.as_str() { "hidden" => o.hidden = !o.hidden, "sizes" => o.folder_sizes = !o.folder_sizes, "lone" => o.lone = !o.lone, "pane" => o.pane = !o.pane, "motion" => o.motion = !o.motion, _ => {} }
+        match k.as_str() { "hidden" => o.hidden = !o.hidden, "sizes" => o.folder_sizes = !o.folder_sizes, "lone" => o.lone = !o.lone, "pane" => o.pane = !o.pane, "motion" => o.motion = !o.motion, "updates" => o.update_check = !o.update_check, _ => {} }
         st.cfg.save();
         apply_opts(ui, &st.cfg);
         ui.set_has_pane(st.cfg.opts.pane);
@@ -719,6 +776,7 @@ fn main() {
     ui.on_ed_suggest_accept(|| { with(|ui, st| ed::accept_suggest(ui, st)); });
     ui.on_ed_lang_pick(|i| { with(|ui, st| ed::set_lang(ui, st, i as usize)); });
     ui.set_ed_langs(ModelRc::new(VecModel::from(syntax::all().iter().map(|l| SharedString::from(l.name)).collect::<Vec<_>>())));
+    ui.on_ed_hscroll(|f| { with(|ui, st| ed::hscroll(ui, st, f)); });
     ui.on_ed_save(|| { with(|ui, st| ed::save(ui, st)); });
     ui.on_ed_eol_toggle(|| { with(|ui, st| ed::toggle_eol(ui, st)); });
     ui.on_ed_find_edited(|t| { with(|ui, st| ed::find_edited(ui, st, t.as_str())); });
@@ -732,6 +790,7 @@ fn main() {
 
     with(|ui, st| { go(ui, st, &start, Hist::None, None); });
 
+    if arg("--script").is_none() || std::env::var("HOP_UPDATE_API").is_ok() { update::spawn_check(cfg_update.0, cfg_update.1); }
     if let Some(script) = arg("--script") { testing::run(&ui, &script); }
     { use slint::winit_030::WinitWindowAccessor; ui.show().unwrap(); ui.window().with_winit_window(|w| { use slint::winit_030::winit::platform::windows::WindowExtWindows; w.set_undecorated_shadow(true); }); }
     ui.run().unwrap();

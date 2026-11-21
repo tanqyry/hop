@@ -8,7 +8,7 @@ export struct TabRow { title: string, dirty: bool, edit: bool, active: bool }
 export struct SideRow { label: string, sub: string, path: string, kind: int, active: bool, meter: float }   // kind: 0 header, 1 pin, 2 alias, 3 drive
 export struct Run { text: string, kind: int }                                                            // 0 base, 1 matched, 2 via, 3 lone folder
 export struct CandRow { runs: [Run], note: string, selected: bool, bad: bool }
-export struct EdLine { tint: int, number: string, runs: [Run], current: bool, sel-a: int, sel-n: int, match-a: int, match-n: int }
+export struct EdLine { off: int, tint: int, number: string, runs: [Run], current: bool, sel-a: int, sel-n: int, match-a: int, match-n: int }
 export struct TraceRow { tok: string, name: string, note: string, warn: bool }
 
 // ---- icons: drawn as paths so they follow the theme colour ----

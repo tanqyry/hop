@@ -43,6 +43,8 @@ pub struct EditBuf {
     pub find_total: usize,
     pub dragging: bool,
     pub force_save: bool,
+    max_cols_at: (u64, usize),
+    max_cols_v: usize,
 }
 
 fn byte_of(s: &str, col: usize) -> usize { s.char_indices().nth(col).map(|(i, _)| i).unwrap_or(s.len()) }
@@ -66,7 +68,7 @@ impl EditBuf {
         let name = leaf(path).to_string();
         let ext_lang = syntax::for_file(&name);
         Ok(EditBuf { lang: ext_lang, ext_lang, manual_lang: false, suggest: None, detected_version: u64::MAX, path: path.to_string(), name, lines, crlf: r.crlf, bom: r.bom, mtime: r.mtime, unit, caret: (0, 0), anchor: None, want_col: 0, top: 0, left: 0,
-            undo: vec![], redo: vec![], last_edit: 0, group: 0, version: 0, saved_version: 0, states: vec!["main"], toks: vec![], find: String::new(), find_hit: None, find_total: 0, dragging: false, force_save: false })
+            undo: vec![], redo: vec![], last_edit: 0, group: 0, version: 0, saved_version: 0, states: vec!["main"], toks: vec![], find: String::new(), find_hit: None, find_total: 0, dragging: false, force_save: false, max_cols_at: (u64::MAX, 0), max_cols_v: 0 })
     }
     /// look at the text: highlight it as what it is, and remember the guess so the header can offer a rename
     pub fn run_detect(&mut self) {
@@ -85,7 +87,7 @@ impl EditBuf {
         while self.toks.len() < upto {
             let i = self.toks.len();
             let st = self.states[i];
-            if hl { let (t, next) = syntax::line(lang, &self.lines[i], st); self.toks.push(t); self.states.push(syntax::intern(lang, next)); }
+            if hl && self.lines[i].len() <= 8000 { let (t, next) = syntax::line(lang, &self.lines[i], st); self.toks.push(t); self.states.push(syntax::intern(lang, next)); }
             else { self.toks.push(vec![(self.lines[i].clone(), 0)]); self.states.push("main"); }
         }
     }
@@ -285,30 +287,50 @@ impl EditBuf {
         }
     }
 
-    fn lines_for_ui(&mut self, first: usize, count: usize, cw: f32) -> Vec<EdLine> {
-        let _ = cw;
+    /// the longest line, in display columns (cached per edit; drives the horizontal scrollbar and the scroll limit)
+    pub fn max_cols(&mut self) -> usize {
+        if self.max_cols_at != (self.version, self.lines.len()) {
+            self.max_cols_v = self.lines.iter().map(|l| disp_col(l, clen(l))).max().unwrap_or(0);
+            self.max_cols_at = (self.version, self.lines.len());
+        }
+        self.max_cols_v
+    }
+
+    /// Only the columns that can be seen are handed to the UI. A line a million characters long would otherwise become
+    /// a text item hundreds of thousands of pixels wide, which the renderer can't take.
+    fn lines_for_ui(&mut self, first: usize, count: usize, cols: usize) -> Vec<EdLine> {
         let last = (first + count).min(self.lines.len());
         self.ensure(last);
         let sel = self.sel();
+        let (lo, hi) = (self.left.saturating_sub(40), self.left + cols + 46);
+        let clamp = |a: i32, n: i32| -> (i32, i32) { let (s0, s1) = (a.max(lo as i32 - 1), (a + n).min(hi as i32 + 1)); if n > 0 && s1 > s0 { (s0, s1 - s0) } else { (0, 0) } };
         (first..last).map(|i| {
-            // tokens -> runs with tabs expanded to spaces so monospace columns line up
+            // tokens -> runs with tabs expanded to spaces so monospace columns line up, cut to the visible columns
             let mut x = 0usize;
-            let runs: Vec<Run> = self.toks[i].iter().map(|(t, c)| {
+            let mut off = 0usize;
+            let mut runs: Vec<Run> = Vec::new();
+            for (t, c) in &self.toks[i] {
+                let x0 = x;
                 let mut s = String::with_capacity(t.len());
                 for ch in t.chars() { if ch == '\t' { let w = 4 - x % 4; s.push_str(&" ".repeat(w)); x += w; } else { s.push(ch); x += 1; } }
-                Run { text: s.into(), kind: *c as i32 }
-            }).collect();
+                if x <= lo || x0 >= hi { continue; }
+                let skip = lo.saturating_sub(x0);
+                let take = hi.min(x) - x0 - skip;
+                if runs.is_empty() { off = x0 + skip; }
+                let piece: String = if skip == 0 && take == s.chars().count() { s } else { s.chars().skip(skip).take(take).collect() };
+                runs.push(Run { text: piece.into(), kind: *c as i32 });
+            }
             let (mut sa, mut sn) = (0i32, 0i32);
             if let Some((a, b)) = sel {
                 if i >= a.0 && i <= b.0 {
                     let s0 = if i == a.0 { disp_col(&self.lines[i], a.1) } else { 0 };
                     let s1 = if i == b.0 { disp_col(&self.lines[i], b.1) } else { disp_col(&self.lines[i], clen(&self.lines[i])) + 1 };
-                    sa = s0 as i32; sn = (s1.saturating_sub(s0)) as i32;
+                    (sa, sn) = clamp(s0 as i32, s1.saturating_sub(s0) as i32);
                 }
             }
             let (mut ma, mut mn) = (0i32, 0i32);
-            if let Some((l, c, len)) = self.find_hit { if l == i { let s0 = disp_col(&self.lines[i], c); ma = s0 as i32; mn = (disp_col(&self.lines[i], c + len) - s0) as i32; } }
-            EdLine { tint: match self.toks[i].first().map(|t| t.1) { Some(11) => 1, Some(12) => 2, _ => 0 }, number: (i + 1).to_string().into(), runs: ModelRc::new(VecModel::from(runs)), current: i == self.caret.0, sel_a: sa, sel_n: sn, match_a: ma, match_n: mn }
+            if let Some((l, c, len)) = self.find_hit { if l == i { let s0 = disp_col(&self.lines[i], c); (ma, mn) = clamp(s0 as i32, (disp_col(&self.lines[i], c + len) - s0) as i32); } }
+            EdLine { off: off as i32, tint: match self.toks[i].first().map(|t| t.1) { Some(11) => 1, Some(12) => 2, _ => 0 }, number: (i + 1).to_string().into(), runs: ModelRc::new(VecModel::from(runs)), current: i == self.caret.0, sel_a: sa, sel_n: sn, match_a: ma, match_n: mn }
         }).collect()
     }
 }
@@ -355,11 +377,24 @@ fn reveal(ui: &App, ed: &mut EditBuf) {
 /// redraw the visible lines, the caret and the header
 pub fn push(ui: &App, st: &mut State) {
     let t = st.tab;
+    let motion = st.cfg.opts.motion;
     let Some(ed) = st.tabs[t].ed.as_deref_mut() else { return };
     let cw = ui.get_ed_char_w().max(1.0);
     let vis = ((ui.get_ed_body_h() / LH) as usize).max(1) + 1;
     ed.top = ed.top.min(ed.lines.len().saturating_sub(1));
-    let lines = ed.lines_for_ui(ed.top, vis, cw);
+    let cols = (((ui.get_ed_body_w() - 56.0 - 24.0) / cw).max(1.0)) as usize + 1;
+    let max = ed.max_cols();
+    ed.left = ed.left.min(max.saturating_sub(cols.saturating_sub(4)));
+    // a buffer of lines above and below the window, so there is something to show while the scroll animation runs
+    const BUF: usize = 12;
+    let first = ed.top.saturating_sub(BUF);
+    let lines = ed.lines_for_ui(first, (ed.top - first) + vis + BUF, cols);
+    ui.set_ed_first_y(first as f32 * LH);
+    let (ty, tx) = (ed.top as f32 * LH, ed.left as f32 * cw);
+    ui.set_ed_ms_y(if motion && (ty - ui.get_ed_scroll_y()).abs() <= (BUF as f32 - 3.0) * LH { 140 } else { 0 });
+    ui.set_ed_ms_x(if motion && (tx - ui.get_ed_scroll_x()).abs() <= 30.0 * cw { 140 } else { 0 });
+    ui.set_ed_scroll_y(ty);
+    ui.set_ed_scroll_x(tx);
     ui.set_ed_lines(ModelRc::new(VecModel::from(lines)));
     ui.set_ed_name(ed.name.as_str().into());
     ui.set_ed_dirty(ed.dirty());
@@ -369,9 +404,15 @@ pub fn push(ui: &App, st: &mut State) {
     ui.set_ed_eol((if ed.crlf { "CRLF" } else { "LF" }).into());
     let dc = disp_col(&ed.lines[ed.caret.0], ed.caret.1);
     ui.set_ed_caret_on(ed.caret.0 >= ed.top && ed.caret.0 < ed.top + vis && ed.sel().is_none());
-    ui.set_ed_caret_x((dc as f32 - ed.left as f32) * cw);
-    ui.set_ed_caret_y((ed.caret.0 as f32 - ed.top as f32) * LH);
+    ui.set_ed_caret_x(dc as f32 * cw);
+    ui.set_ed_caret_y(ed.caret.0 as f32 * LH);
     ui.set_ed_left_px(ed.left as f32 * cw);
+    {
+        let (total, bw) = ((max + 4).max(cols) as f32, (ui.get_ed_body_w() - 56.0 - 16.0).max(1.0));
+        ui.set_ed_hsb_on(max + 4 > cols);
+        ui.set_ed_hsb_w(((cols as f32 / total) * bw).min(bw).max(24.0));
+        ui.set_ed_hsb_x((ed.left as f32 / total * bw).min(bw - 24.0).max(0.0));
+    }
     ui.set_ed_find_count(if ed.find.is_empty() { SharedString::new() } else if ed.find_total == 0 { "No results".into() } else { format!("{} found", ed.find_total).into() });
     let total = ed.lines.len().max(1) as f32;
     let h = ui.get_ed_body_h().max(1.0);
@@ -456,7 +497,7 @@ pub fn mouse(ui: &App, st: &mut State, kind: i32, x: f32, y: f32, shift: bool) {
     let p = ed.pos_at(line, disp);
     match kind {
         0 => { ed.dragging = true; if shift { if ed.anchor.is_none() { ed.anchor = Some(ed.caret); } } else { ed.anchor = Some(p); } ed.caret = p; ed.want_col = disp_col(&ed.lines[p.0], p.1); }
-        1 if ed.dragging => { if ed.anchor.is_none() { ed.anchor = Some(ed.caret); } ed.caret = p; ed.want_col = disp_col(&ed.lines[p.0], p.1); }
+        1 if ed.dragging => { if ed.anchor.is_none() { ed.anchor = Some(ed.caret); } ed.caret = p; ed.want_col = disp_col(&ed.lines[p.0], p.1); reveal(ui, ed); }
         2 => { ed.dragging = false; if ed.anchor == Some(ed.caret) { ed.anchor = None; } }
         _ => return,
     }
@@ -467,7 +508,19 @@ pub fn scroll(ui: &App, st: &mut State, dy: f32, dx: f32) {
     let Some(ed) = cur(st) else { return };
     let n = 3usize;
     if dy > 0.0 { ed.top = ed.top.saturating_sub(n); } else if dy < 0.0 { ed.top = (ed.top + n).min(ed.lines.len().saturating_sub(1)); }
-    if dx > 0.0 { ed.left = ed.left.saturating_sub(4); } else if dx < 0.0 { ed.left += 4; }
+    let cols = (((ui.get_ed_body_w() - 56.0 - 24.0) / ui.get_ed_char_w().max(1.0)).max(1.0)) as usize;
+    let max = ed.max_cols();
+    if dx > 0.0 { ed.left = ed.left.saturating_sub(6); } else if dx < 0.0 { ed.left = (ed.left + 6).min(max.saturating_sub(cols.saturating_sub(4))); }
+    push(ui, st);
+}
+
+/// drag on the horizontal scrollbar: frac is 0..1 along its track
+pub fn hscroll(ui: &App, st: &mut State, frac: f32) {
+    let Some(ed) = cur(st) else { return };
+    let cols = (((ui.get_ed_body_w() - 56.0 - 24.0) / ui.get_ed_char_w().max(1.0)).max(1.0)) as usize;
+    let max = ed.max_cols() + 4;
+    let target = (frac.clamp(0.0, 1.0) * max as f32) as usize;
+    ed.left = target.saturating_sub(cols / 2).min(max.saturating_sub(cols));
     push(ui, st);
 }
 

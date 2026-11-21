@@ -23,10 +23,12 @@ pub struct Opts {
     pub theme: String,     // dark | light
     pub density: String,   // tight | normal | loose
     pub aliases_open: bool,
+    pub update_check: bool,
+    pub update_skip: String,   // a release tag the user chose not to be asked about again
 }
 impl Default for Opts {
     fn default() -> Self {
-        Opts { lone: true, hidden: false, pane: true, view: "auto".into(), tile: "m".into(), folder_sizes: true, motion: true, theme: "dark".into(), density: "normal".into(), aliases_open: true }
+        Opts { lone: true, hidden: false, pane: true, view: "auto".into(), tile: "m".into(), folder_sizes: true, motion: true, theme: "dark".into(), density: "normal".into(), aliases_open: true, update_check: true, update_skip: String::new() }
     }
 }
 

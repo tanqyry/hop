@@ -43,6 +43,14 @@ The app is not that serious so even ai coded contributions are appreciated. If y
 Grab `hop-windows-x64.exe` from the [releases](../../releases) page and run it. There is no installer and no
 dependency. Settings live in `%APPDATA%\hop\config.json`.
 
+### Updates
+
+hop checks GitHub for a newer release when it starts (one small request, nothing else is sent). If there is one,
+a banner offers **Update**, **Later**, or **Skip this one**, which stays quiet until the next release. Updating
+downloads the new exe, checks it against the release's `.sha256` file, swaps it in and restarts. Turn the check off
+in the settings menu. To publish an update: bump `version` in `Cargo.toml`, push a tag like `v0.3.0`, and the
+release workflow attaches `hop-windows-x64.exe` and its checksum.
+
 ## Build
 
 You need a recent stable Rust toolchain and the MSVC build tools (Visual Studio Build Tools, "Desktop development with
@@ -68,6 +76,8 @@ rendering, which uses far more memory. A crash writes its reason to `%APPDATA%\h
 | | |
 |---|---|
 | `/` or `Ctrl+L` | go bar |
+| `alias name` in the go bar | save the current folder under that name, then type the name to come back |
+| `pin` in the go bar | pin or unpin the current folder |
 | `Alt+←` `Alt+→` `Alt+↑` | back, forward, up |
 | `Ctrl+T` `Ctrl+W` `Ctrl+Tab` | new, close, next tab |
 | `Ctrl+D` | pin or unpin the current folder |

@@ -81,6 +81,22 @@ export component App inherits Window {
     out property <length> ed-gutter: 56px;
     callback ed-mouse(int, length, length, bool);
     callback ed-scroll(length, length);
+    in property <bool> ed-hsb-on;
+    in property <length> ed-hsb-x;
+    in property <length> ed-hsb-w;
+    callback ed-hscroll(float);
+    // smooth scrolling: Rust sets the target, the animation does the rest (0 ms for big jumps)
+    in property <length> ed-scroll-y;
+    in property <length> ed-scroll-x;
+    in property <length> ed-first-y;
+    in property <duration> ed-ms-y: 140ms;
+    in property <duration> ed-ms-x: 140ms;
+    property <length> sy: root.ed-scroll-y;
+    property <length> sx: root.ed-scroll-x;
+    animate sy { duration: root.ed-ms-y; easing: ease-out; }
+    animate sx { duration: root.ed-ms-x; easing: ease-out; }
+    in property <duration> list-ms: 130ms;
+    animate list-y { duration: root.list-ms; easing: ease-out; }
     callback ed-resized();
     in property <[string]> ed-langs;
     callback ed-lang-pick(int);
@@ -98,6 +114,10 @@ export component App inherits Window {
     in property <bool> opt-lone;
     in property <bool> opt-pane;
     in property <bool> opt-motion;
+    in property <bool> opt-updates;
+    in property <string> update-text;
+    in property <bool> update-busy;
+    callback update-action(int);
     in property <int> opt-theme;
     callback setting-toggled(string);
     callback theme-pick(int);
@@ -549,26 +569,29 @@ export component App inherits Window {
                             changed height => { root.ed-body-h = self.height; root.ed-resized(); }
                             init => { root.ed-body-w = self.width; root.ed-body-h = self.height; root.ed-resized(); }
                             for line[i] in root.ed-lines: Rectangle {
-                                y: i * 20px; height: 20px; width: parent.width;
+                                y: root.ed-first-y + i * 20px - root.sy; height: 20px; width: parent.width;
                                 if line.tint != 0: Rectangle { background: (line.tint == 1 ? Theme.tok(2) : Theme.tok(10)).transparentize(0.86); }
                                 if line.current: Rectangle { background: Theme.hov; }
                                 Text { x: 0px; width: root.ed-gutter - 14px; text: line.number; horizontal-alignment: right; color: line.current ? Theme.fg2 : Theme.fg3; font-family: "Cascadia Mono"; font-size: 13px; vertical-alignment: center; }
                                 Rectangle {
                                     x: root.ed-gutter; width: parent.width - root.ed-gutter; clip: true;
-                                    if line.sel-n > 0: Rectangle { x: 12px + line.sel-a * root.ed-char-w - root.ed-left-px; width: line.sel-n * root.ed-char-w; background: Theme.fg.transparentize(0.78); }
-                                    if line.match-n > 0: Rectangle { x: 12px + line.match-a * root.ed-char-w - root.ed-left-px; width: line.match-n * root.ed-char-w; background: #d6b66b.transparentize(0.6); border-radius: 2px; }
+                                    if line.sel-n > 0: Rectangle { x: 12px + line.sel-a * root.ed-char-w - root.sx; width: line.sel-n * root.ed-char-w; background: Theme.fg.transparentize(0.78); }
+                                    if line.match-n > 0: Rectangle { x: 12px + line.match-a * root.ed-char-w - root.sx; width: line.match-n * root.ed-char-w; background: #d6b66b.transparentize(0.6); border-radius: 2px; }
                                     HorizontalLayout {
-                                        x: 12px - root.ed-left-px; spacing: 0px; alignment: start;
+                                        x: 12px + line.off * root.ed-char-w - root.sx; spacing: 0px; alignment: start;
                                         for run in line.runs: Text { text: run.text; color: Theme.tok(run.kind); font-family: "Cascadia Mono"; font-size: 13px; vertical-alignment: center; }
                                     }
                                 }
                             }
-                            if root.ed-caret-on: Rectangle {
-                                x: root.ed-gutter + 12px + root.ed-caret-x; y: root.ed-caret-y + 2px; width: 2px; height: 16px; background: Theme.fg;
-                                opacity: root.blink ? 1 : 0;
-                                animate x { duration: 85ms; easing: ease-out; }
-                                animate y { duration: 85ms; easing: ease-out; }
-                                animate opacity { duration: 120ms; }
+                            Rectangle {
+                                x: -root.sx; y: -root.sy; width: 0px; height: 0px;
+                                if root.ed-caret-on: Rectangle {
+                                    x: root.ed-gutter + 12px + root.ed-caret-x; y: root.ed-caret-y + 2px; width: 2px; height: 16px; background: Theme.fg;
+                                    opacity: root.blink ? 1 : 0;
+                                    animate x { duration: 85ms; easing: ease-out; }
+                                    animate y { duration: 85ms; easing: ease-out; }
+                                    animate opacity { duration: 120ms; }
+                                }
                             }
                             if root.ed-sb-on: Rectangle { x: parent.width - 8px; y: root.ed-sb-y; width: 4px; height: root.ed-sb-h; border-radius: 2px; background: Theme.fg3.transparentize(0.5); }
                             TouchArea {
@@ -578,7 +601,15 @@ export component App inherits Window {
                                     if (ev.kind == PointerEventKind.up) { root.ed-mouse(2, self.mouse-x - 12px, self.mouse-y, false); }
                                 }
                                 moved => { if (self.pressed) { root.ed-mouse(1, self.mouse-x - 12px, self.mouse-y, true); } }
-                                scroll-event(ev) => { root.ed-scroll(ev.delta-y, ev.delta-x); accept }
+                                scroll-event(ev) => { if (ev.modifiers.shift) { root.ed-scroll(0px, ev.delta-y); } else { root.ed-scroll(ev.delta-y, ev.delta-x); } accept }
+                            }
+                            if root.ed-hsb-on: Rectangle {
+                                x: root.ed-gutter + 8px; y: parent.height - 12px; width: parent.width - root.ed-gutter - 16px; height: 10px;
+                                Rectangle { x: root.ed-hsb-x; y: 3px; width: root.ed-hsb-w; height: 4px; border-radius: 2px; background: Theme.fg3.transparentize(hs.has-hover || hs.pressed ? 0.2 : 0.5); }
+                                hs := TouchArea {
+                                    pointer-event(ev) => { if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) { root.ed-hscroll(self.mouse-x / self.width); } }
+                                    moved => { if (self.pressed) { root.ed-hscroll(self.mouse-x / self.width); } }
+                                }
                             }
                             if root.find-open: Rectangle {
                                 x: parent.width - 300px; y: 6px; width: 284px; height: 40px;
@@ -710,6 +741,31 @@ export component App inherits Window {
             }
         }
 
+        if root.update-text != "": Rectangle {
+            x: root.width - 456px; y: root.height - 92px; width: 436px; height: 56px;
+            background: Theme.sheet2; border-radius: Theme.r4;
+            drop-shadow-blur: 18px; drop-shadow-color: #00000066; drop-shadow-offset-y: 4px;
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 10px; spacing: 6px;
+                Text { text: root.update-text; color: Theme.fg; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                if !root.update-busy: Rectangle {
+                    width: 64px; height: 32px; y: 12px; border-radius: Theme.r2; background: ua.has-hover ? Theme.acc.brighter(0.1) : Theme.acc;
+                    Text { text: "Update"; color: #ffffff; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    ua := TouchArea { clicked => { root.update-action(0); } }
+                }
+                if !root.update-busy: Rectangle {
+                    width: 52px; height: 32px; y: 12px; border-radius: Theme.r2; background: la2.has-hover ? Theme.hov : transparent;
+                    Text { text: "Later"; color: Theme.fg2; horizontal-alignment: center; vertical-alignment: center; }
+                    la2 := TouchArea { clicked => { root.update-action(1); } }
+                }
+                if !root.update-busy: Rectangle {
+                    width: 96px; height: 32px; y: 12px; border-radius: Theme.r2; background: sk.has-hover ? Theme.hov : transparent;
+                    Text { text: "Skip this one"; color: Theme.fg3; font-size: 12.5px; horizontal-alignment: center; vertical-alignment: center; }
+                    sk := TouchArea { clicked => { root.update-action(2); } }
+                }
+            }
+        }
+
         settings-popup := PopupWindow {
             x: root.width - 300px; y: 44px;
             width: 280px;
@@ -720,7 +776,7 @@ export component App inherits Window {
                     Text { text: "Theme"; color: Theme.fg3; font-size: 12.5px; font-weight: 600; }
                     Seg { labels: ["Dark", "Light"]; current: root.opt-theme; picked(i) => { root.theme-pick(i); } }
                     Rectangle { height: 6px; }
-                    for it[i] in [{ t: "Show hidden items", k: "hidden", v: root.opt-hidden }, { t: "Folder sizes", k: "sizes", v: root.opt-sizes }, { t: "Open lone folders", k: "lone", v: root.opt-lone }, { t: "Details pane", k: "pane", v: root.opt-pane }, { t: "Animations", k: "motion", v: root.opt-motion }]: Rectangle {
+                    for it[i] in [{ t: "Show hidden items", k: "hidden", v: root.opt-hidden }, { t: "Folder sizes", k: "sizes", v: root.opt-sizes }, { t: "Open lone folders", k: "lone", v: root.opt-lone }, { t: "Details pane", k: "pane", v: root.opt-pane }, { t: "Animations", k: "motion", v: root.opt-motion }, { t: "Check for updates", k: "updates", v: root.opt-updates }]: Rectangle {
                         height: 30px;
                         HorizontalLayout {
                             padding-left: 4px; padding-right: 4px;
@@ -747,6 +803,14 @@ export component App inherits Window {
                     Seg { labels: ["Name", "Date", "Type", "Size"]; current: root.sort-key; picked(i) => { root.sort-pick(i); } }
                 }
             }
+        }
+
+        // clicking anywhere outside the bar and its results closes them
+        if root.bar-editing: Rectangle {
+            TouchArea { x: 0px; y: 0px; width: root.width; height: max(bar-box.absolute-position.y, 0px); pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { root.bar-closed(); } } }
+            TouchArea { x: 0px; y: bar-box.absolute-position.y + bar-box.height; width: root.width; height: max(root.height - (bar-box.absolute-position.y + bar-box.height), 0px); pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { root.bar-closed(); } } }
+            TouchArea { x: 0px; y: bar-box.absolute-position.y; width: max(bar-box.absolute-position.x, 0px); height: bar-box.height; pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { root.bar-closed(); } } }
+            TouchArea { x: bar-box.absolute-position.x + bar-box.width; y: bar-box.absolute-position.y; width: max(root.width - (bar-box.absolute-position.x + bar-box.width), 0px); height: bar-box.height; pointer-event(ev) => { if (ev.kind == PointerEventKind.down) { root.bar-closed(); } } }
         }
 
         // ---------- go-bar results ----------
