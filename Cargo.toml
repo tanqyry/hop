@@ -1,6 +1,6 @@
 [package]
 name = "hop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A file explorer you can type at: path fragments, tabs, tiles, folder sizes and a built-in editor, in about 45 MB of RAM"
 license = "GPL-3.0-or-later"
